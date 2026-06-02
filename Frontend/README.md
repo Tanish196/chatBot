@@ -54,8 +54,8 @@ Make sure you have the following installed:
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/Tanish196/salesCoachChatbot.git
-   cd salesCoachChatbot/Frontend
+   git clone https://github.com/Tanish196/chatBot.git
+   cd chatBot/Frontend
    ```
 
 2. **Install dependencies**

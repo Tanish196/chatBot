@@ -20,7 +20,6 @@ def initialize_db():
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS chatbot_memory (
         id INTEGER PRIMARY KEY,
-        system_prompt TEXT,
         summary TEXT,
         recent_messages TEXT
     )
@@ -29,21 +28,14 @@ def initialize_db():
     conn.commit()
     conn.close()
 
-def save_memory(
-    system_prompt,
-    summary,
-    recent_messages
-):
+def save_memory(summary, recent_messages):
 
     conn = sqlite3.connect("chat_memory.db")
     cursor = conn.cursor()
 
     messages_json = json.dumps(
         [
-            {
-                "type": msg.__class__.__name__,
-                "content": msg.content
-            }
+            {"type": msg.__class__.__name__, "content": msg.content}
             for msg in recent_messages
         ]
     )
@@ -53,22 +45,17 @@ def save_memory(
         INSERT OR REPLACE INTO chatbot_memory
         (
             id,
-            system_prompt,
             summary,
             recent_messages
         )
         VALUES (?, ?, ?, ?)
         """,
-        (
-            1,
-            system_prompt,
-            summary,
-            messages_json
-        )
+        (1, summary, messages_json),
     )
 
     conn.commit()
     conn.close()
+
 
 def load_memory():
 
@@ -77,7 +64,6 @@ def load_memory():
 
     cursor.execute("""
     SELECT
-        system_prompt,
         summary,
         recent_messages
     FROM chatbot_memory
@@ -91,36 +77,22 @@ def load_memory():
     if row is None:
         return "", "", []
 
-    system_prompt = row[0]
-    summary = row[1]
+    summary = row[0]
 
-    stored_messages = json.loads(
-        row[2]
-    )
+    stored_messages = json.loads(row[1])
 
     recent_messages = []
 
     for msg in stored_messages:
 
         if msg["type"] == "HumanMessage":
-            recent_messages.append(
-                HumanMessage(
-                    content=msg["content"]
-                )
-            )
+            recent_messages.append(HumanMessage(content=msg["content"]))
 
         elif msg["type"] == "AIMessage":
-            recent_messages.append(
-                AIMessage(
-                    content=msg["content"]
-                )
-            )
+            recent_messages.append(AIMessage(content=msg["content"]))
 
-    return (
-        system_prompt,
-        summary,
-        recent_messages
-    )
+    return (summary, recent_messages)
+
 
 def format_messages(messages):
 
@@ -129,34 +101,21 @@ def format_messages(messages):
     for msg in messages:
 
         if isinstance(msg, HumanMessage):
-            formatted.append(
-                f"Human: {msg.content}"
-            )
+            formatted.append(f"Human: {msg.content}")
 
         elif isinstance(msg, AIMessage):
-            formatted.append(
-                f"AI: {msg.content}"
-            )
+            formatted.append(f"AI: {msg.content}")
 
     return "\n".join(formatted)
+
 
 def main():
 
     initialize_db()
 
-    system_prompt, summary, recent_messages = load_memory()
+    summary, recent_messages = load_memory()
 
-    model = ChatOllama(
-        model="mistral:latest"
-    )
-
-    if not system_prompt:
-
-        system_prompt = input(
-            "Give a base prompt to help AI decide the nature of this chat session:\n> "
-        )
-
-    print("\nType /bye to exit.\n")
+    model = ChatOllama(model="mistral:latest")
 
     while True:
 
@@ -166,50 +125,27 @@ def main():
             print("Goodbye!")
             break
 
-        recent_messages.append(
-            HumanMessage(
-                content=user_input
-            )
-        )
+        recent_messages.append(HumanMessage(content=user_input))
 
-        messages = [
-            SystemMessage(
-                content=f"""
-Base Prompt:
-{system_prompt}
-
+        messages = [SystemMessage(content=f"""
 Conversation Summary:
 {summary}
 
 Use the summary as memory of older conversations.
 Use recent messages for detailed context.
-"""
-            )
-        ] + recent_messages
+""")] + recent_messages
 
         response = model.invoke(messages)
 
-        print(
-            f"AI: {response.content}\n"
-        )
+        print(f"AI: {response.content}\n")
 
-        recent_messages.append(
-            AIMessage(
-                content=response.content
-            )
-        )
+        recent_messages.append(AIMessage(content=response.content))
 
         if len(recent_messages) > 40:
 
-            old_messages = (
-                recent_messages[:-20]
-            )
+            old_messages = recent_messages[:-20]
 
-            old_chat_text = (
-                format_messages(
-                    old_messages
-                )
-            )
+            old_chat_text = format_messages(old_messages)
 
             summary_prompt = f"""
 You are maintaining long-term memory for a chatbot.
@@ -232,27 +168,16 @@ Rules:
 - Keep summary concise.
 """
 
-            summary_response = model.invoke(
-                summary_prompt
-            )
+            summary_response = model.invoke(summary_prompt)
 
-            summary = (
-                summary_response.content
-            )
+            summary = summary_response.content
 
-            recent_messages = (
-                recent_messages[-20:]
-            )
+            recent_messages = recent_messages[-20:]
 
-            print(
-                "\n[Memory summarized]\n"
-            )
+            print("\n[Memory summarized]\n")
 
-        save_memory(
-            system_prompt,
-            summary,
-            recent_messages
-        )
+        save_memory(summary, recent_messages)
+
 
 if __name__ == "__main__":
     main()
