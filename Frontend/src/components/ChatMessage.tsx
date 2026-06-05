@@ -60,7 +60,9 @@ export default function ChatMessage({ role, content, timestamp }: ChatMessagePro
           {isUser ? (
             content
           ) : (
-            <ReactMarkdown className="prose prose-sm max-w-none text-gray-800">{content}</ReactMarkdown>
+            <div className="prose prose-sm max-w-none text-gray-800">
+              <ReactMarkdown>{content}</ReactMarkdown>
+            </div>
           )}
         </div>
         {timeLabel && (
