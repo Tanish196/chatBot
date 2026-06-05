@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Chat, Message } from '../types/chat';
 
 export function useChat() {
@@ -9,6 +9,38 @@ export function useChat() {
   const [lastUserMessage, setLastUserMessage] = useState<string | null>(null);
 
   const currentChat = chats.find(chat => chat.id === currentChatId);
+
+  // Load chat history from backend on mount
+  useEffect(() => {
+    let active = true;
+    async function loadHistory() {
+      try {
+        const response = await fetch('/api/chats');
+        if (response.ok && active) {
+          const data = await response.json();
+          const parsedChats = data.map((chat: any) => ({
+            ...chat,
+            createdAt: new Date(chat.createdAt),
+            updatedAt: new Date(chat.updatedAt),
+            messages: chat.messages.map((m: any) => ({
+              ...m,
+              timestamp: new Date(m.timestamp),
+            })),
+          }));
+          setChats(parsedChats);
+          if (parsedChats.length > 0) {
+            setCurrentChatId(parsedChats[0].id);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to load chat history from backend', err);
+      }
+    }
+    void loadHistory();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const sendMessage = useCallback(async (content: string) => {
     let chatId = currentChatId;
@@ -27,6 +59,7 @@ export function useChat() {
     setError(null);
     setLastUserMessage(content);
 
+    // Optimistically add the user message
     setChats(prevChats => {
       const existingChatIndex = prevChats.findIndex(chat => chat.id === chatId);
       if (existingChatIndex >= 0) {
@@ -52,10 +85,10 @@ export function useChat() {
     setIsLoading(true);
 
     try {
-      // Fetching from backend via the configured Vite proxy
-      const response = await fetch(`/chat?user_input=${encodeURIComponent(content)}`, {
-        method: 'GET',
-        headers: { 'Accept': 'application/json' },
+      const response = await fetch(`/api/chats/${chatId}/message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: content }),
       });
 
       if (!response.ok) {
@@ -65,6 +98,7 @@ export function useChat() {
 
       const data = await response.json();
       const reply = data?.res?.trim();
+      const updatedTitle = data?.title;
 
       if (!reply) throw new Error('Empty response from API');
 
@@ -81,6 +115,7 @@ export function useChat() {
           const updatedChats = [...prevChats];
           updatedChats[chatIndex] = {
             ...updatedChats[chatIndex],
+            title: updatedTitle || updatedChats[chatIndex].title,
             messages: [...updatedChats[chatIndex].messages, assistantMessage],
             updatedAt: new Date(),
           };
@@ -135,6 +170,17 @@ export function useChat() {
   }, []);
 
   const deleteChat = useCallback((chatId: string) => {
+    const performDelete = async () => {
+      try {
+        await fetch(`/api/chats/${chatId}`, {
+          method: 'DELETE',
+        });
+      } catch (err) {
+        console.error("Failed to delete chat from backend", err);
+      }
+    };
+    void performDelete();
+
     setChats((prevChats) => {
       return prevChats.filter((chat) => chat.id !== chatId);
     });

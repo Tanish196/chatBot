@@ -10,9 +10,10 @@ export default defineConfig({
   server: {
     // In Frontend/vite.config.ts
     proxy: {
-      '/chat': {
-        target: 'http://localhost:8000',
+      '/api': {
+        target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api/, ''),
       },
     }
   },
