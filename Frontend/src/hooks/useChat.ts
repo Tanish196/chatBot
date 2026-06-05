@@ -1,88 +1,129 @@
 import { useState, useCallback } from 'react';
 import { Chat, Message } from '../types/chat';
 
-const MAX_SAVED_CHATS = 10;
-
-type StoredMessage = Omit<Message, 'timestamp'> & { timestamp: string | Date };
-type StoredChat = Omit<Chat, 'messages' | 'createdAt' | 'updatedAt'> & {
-  messages: StoredMessage[];
-  createdAt: string | Date;
-  updatedAt: string | Date;
-};
-
 export function useChat() {
+  const [chats, setChats] = useState<Chat[]>([]);
   const [currentChatId, setCurrentChatId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastUserMessage, setLastUserMessage] = useState<string | null>(null);
 
-const sendMessage = useCallback(async (content: string) => {
-  let chatId = currentChatId;
-  if (!chatId) {
-    chatId = `chat-${Date.now()}`;
-    setCurrentChatId(chatId);
-  }
+  const currentChat = chats.find(chat => chat.id === currentChatId);
 
-  const userMessage: Message = {
-    id: `msg-${Date.now()}`,
-    content,
-    sender: 'user',
-    timestamp: new Date(),
-  };
-
-  setError(null);
-  setLastUserMessage(content);
-
-  // Capture history BEFORE updating state (stale closure safe)
-
-  setIsLoading(true);
-
-  try {
-    const response = await fetch('/chat', {
-      method: 'GET',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_input: content,             
-      }),
-    });
-
-    if (!response || !response.json()) {
-      const errorPayload = await response.json().catch(() => null);
-      throw new Error(errorPayload?.error || 'Chat request failed');
+  const sendMessage = useCallback(async (content: string) => {
+    let chatId = currentChatId;
+    if (!chatId) {
+      chatId = `chat-${Date.now()}`;
+      setCurrentChatId(chatId);
     }
 
-    const data = await response.json();
-    const reply = data?.reply?.trim();
-
-    if (!reply) throw new Error('Empty response from API');
-
-    const assistantMessage: Message = {
-      id: `msg-${Date.now()}-assistant`,
-      content: reply,
-      sender: 'assistant',
+    const userMessage: Message = {
+      id: `msg-${Date.now()}`,
+      content,
+      sender: 'user',
       timestamp: new Date(),
     };
-    
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unexpected error';
-    setError(message);
 
-    const errorMessage: Message = {
-      id: `msg-${Date.now()}-error`,
-      content: "Something went wrong. The assistant couldn't respond.",
-      sender: 'assistant',
-      timestamp: new Date(),
-      isError: true,
-    };
+    setError(null);
+    setLastUserMessage(content);
 
-  } finally {
-    setIsLoading(false);
-  }
+    setChats(prevChats => {
+      const existingChatIndex = prevChats.findIndex(chat => chat.id === chatId);
+      if (existingChatIndex >= 0) {
+        const updatedChats = [...prevChats];
+        updatedChats[existingChatIndex] = {
+          ...updatedChats[existingChatIndex],
+          messages: [...updatedChats[existingChatIndex].messages, userMessage],
+          updatedAt: new Date(),
+        };
+        return updatedChats;
+      } else {
+        const newChat: Chat = {
+          id: chatId!,
+          title: content.slice(0, 40) + (content.length > 40 ? '...' : ''),
+          messages: [userMessage],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        return [newChat, ...prevChats];
+      }
+    });
+
+    setIsLoading(true);
+
+    try {
+      // Fetching from backend via the configured Vite proxy
+      const response = await fetch(`/chat?user_input=${encodeURIComponent(content)}`, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+      });
+
+      if (!response.ok) {
+        const errorPayload = await response.json().catch(() => null);
+        throw new Error(errorPayload?.detail || 'Chat request failed');
+      }
+
+      const data = await response.json();
+      const reply = data?.res?.trim();
+
+      if (!reply) throw new Error('Empty response from API');
+
+      const assistantMessage: Message = {
+        id: `msg-${Date.now()}-assistant`,
+        content: reply,
+        sender: 'assistant',
+        timestamp: new Date(),
+      };
+
+      setChats(prevChats => {
+        const chatIndex = prevChats.findIndex(chat => chat.id === chatId);
+        if (chatIndex >= 0) {
+          const updatedChats = [...prevChats];
+          updatedChats[chatIndex] = {
+            ...updatedChats[chatIndex],
+            messages: [...updatedChats[chatIndex].messages, assistantMessage],
+            updatedAt: new Date(),
+          };
+          return updatedChats;
+        }
+        return prevChats;
+      });
+
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unexpected error';
+      setError(message);
+
+      const errorMessage: Message = {
+        id: `msg-${Date.now()}-error`,
+        content: `Something went wrong: ${message}`,
+        sender: 'assistant',
+        timestamp: new Date(),
+        isError: true,
+      };
+
+      setChats(prevChats => {
+        const chatIndex = prevChats.findIndex(chat => chat.id === chatId);
+        if (chatIndex >= 0) {
+          const updatedChats = [...prevChats];
+          updatedChats[chatIndex] = {
+            ...updatedChats[chatIndex],
+            messages: [...updatedChats[chatIndex].messages, errorMessage],
+            updatedAt: new Date(),
+          };
+          return updatedChats;
+        }
+        return prevChats;
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  }, [currentChatId]);
 
   const retryLastMessage = useCallback(() => {
     if (!lastUserMessage || isLoading) return;
     void sendMessage(lastUserMessage);
   }, [isLoading, lastUserMessage, sendMessage]);
+
   const selectChat = useCallback((chatId: string) => {
     setCurrentChatId(chatId);
   }, []);
@@ -94,12 +135,18 @@ const sendMessage = useCallback(async (content: string) => {
   }, []);
 
   const deleteChat = useCallback((chatId: string) => {
+    setChats((prevChats) => {
+      return prevChats.filter((chat) => chat.id !== chatId);
+    });
 
     if (currentChatId === chatId) {
       setCurrentChatId(null);
     }
+  }, [currentChatId]);
 
   return {
+    chats,
+    currentChat,
     currentChatId,
     isLoading,
     error,
@@ -110,3 +157,4 @@ const sendMessage = useCallback(async (content: string) => {
     startNewChat,
     deleteChat,
   };
+}
