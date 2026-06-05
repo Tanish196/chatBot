@@ -1,5 +1,5 @@
 from dotenv import load_dotenv
-
+from fastapi import FastAPI
 from langchain_ollama import ChatOllama
 from langchain_core.messages import (
     HumanMessage,
@@ -10,7 +10,10 @@ from langchain_core.messages import (
 import sqlite3
 import json
 
+app = FastAPI()
+
 load_dotenv()
+
 
 def initialize_db():
 
@@ -27,6 +30,7 @@ def initialize_db():
 
     conn.commit()
     conn.close()
+
 
 def save_memory(summary, recent_messages):
 
@@ -48,7 +52,7 @@ def save_memory(summary, recent_messages):
             summary,
             recent_messages
         )
-        VALUES (?, ?, ?, ?)
+        VALUES (?, ?, ?)
         """,
         (1, summary, messages_json),
     )
@@ -75,7 +79,7 @@ def load_memory():
     conn.close()
 
     if row is None:
-        return "", "", []
+        return "", []
 
     summary = row[0]
 
@@ -109,7 +113,8 @@ def format_messages(messages):
     return "\n".join(formatted)
 
 
-def main():
+@app.get("/chat")
+def chat(user_input: str):
 
     initialize_db()
 
@@ -117,37 +122,28 @@ def main():
 
     model = ChatOllama(model="mistral:latest")
 
-    while True:
+    recent_messages.append(HumanMessage(content=user_input))
 
-        user_input = input("You: ")
-
-        if user_input.lower() == "/bye":
-            print("Goodbye!")
-            break
-
-        recent_messages.append(HumanMessage(content=user_input))
-
-        messages = [SystemMessage(content=f"""
+    messages = [SystemMessage(content=f"""
 Conversation Summary:
 {summary}
 
-Use the summary as memory of older conversations.
+Use the summary as memory of older conversations. 
 Use recent messages for detailed context.
+If the summary is empty just use recent messages.
 """)] + recent_messages
 
-        response = model.invoke(messages)
+    response = model.invoke(messages)
 
-        print(f"AI: {response.content}\n")
+    recent_messages.append(AIMessage(content=response.content))
 
-        recent_messages.append(AIMessage(content=response.content))
+    if len(recent_messages) > 40:
 
-        if len(recent_messages) > 40:
+        old_messages = recent_messages[:-20]
 
-            old_messages = recent_messages[:-20]
+        old_chat_text = format_messages(old_messages)
 
-            old_chat_text = format_messages(old_messages)
-
-            summary_prompt = f"""
+        summary_prompt = f"""
 You are maintaining long-term memory for a chatbot.
 
 Current Summary:
@@ -168,16 +164,12 @@ Rules:
 - Keep summary concise.
 """
 
-            summary_response = model.invoke(summary_prompt)
+        summary_response = model.invoke(summary_prompt)
 
-            summary = summary_response.content
+        summary = summary_response.content
 
-            recent_messages = recent_messages[-20:]
+        recent_messages = recent_messages[-20:]
 
-            print("\n[Memory summarized]\n")
+    save_memory(summary, recent_messages)
 
-        save_memory(summary, recent_messages)
-
-
-if __name__ == "__main__":
-    main()
+    return {"res": response.content}
