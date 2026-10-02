@@ -96,15 +96,10 @@ export function useChat() {
         throw new Error(errorPayload?.detail || 'Chat request failed');
       }
 
-      const data = await response.json();
-      const reply = data?.res?.trim();
-      const updatedTitle = data?.title;
-
-      if (!reply) throw new Error('Empty response from API');
-
+      const assistantMsgId = `msg-${Date.now()}-assistant`;
       const assistantMessage: Message = {
-        id: `msg-${Date.now()}-assistant`,
-        content: reply,
+        id: assistantMsgId,
+        content: '',
         sender: 'assistant',
         timestamp: new Date(),
       };
@@ -115,7 +110,6 @@ export function useChat() {
           const updatedChats = [...prevChats];
           updatedChats[chatIndex] = {
             ...updatedChats[chatIndex],
-            title: updatedTitle || updatedChats[chatIndex].title,
             messages: [...updatedChats[chatIndex].messages, assistantMessage],
             updatedAt: new Date(),
           };
@@ -123,6 +117,75 @@ export function useChat() {
         }
         return prevChats;
       });
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+      if (!reader) throw new Error('No response body');
+
+      let reply = '';
+      let buffer = '';
+      
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        
+        // Keep the last incomplete line in the buffer
+        buffer = lines.pop() || '';
+        
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const dataStr = line.substring(6).trim();
+            if (dataStr === '[DONE]') break;
+            if (!dataStr) continue;
+            
+            try {
+              const data = JSON.parse(dataStr);
+              if (data.chunk) {
+                reply += data.chunk;
+                setChats(prevChats => {
+                  const chatIndex = prevChats.findIndex(chat => chat.id === chatId);
+                  if (chatIndex >= 0) {
+                    const updatedChats = [...prevChats];
+                    const msgIndex = updatedChats[chatIndex].messages.findIndex(m => m.id === assistantMsgId);
+                    if (msgIndex >= 0) {
+                      const updatedMessages = [...updatedChats[chatIndex].messages];
+                      updatedMessages[msgIndex] = { ...updatedMessages[msgIndex], content: reply };
+                      updatedChats[chatIndex] = {
+                        ...updatedChats[chatIndex],
+                        messages: updatedMessages
+                      };
+                    }
+                    return updatedChats;
+                  }
+                  return prevChats;
+                });
+              } else if (data.title) {
+                setChats(prevChats => {
+                  const chatIndex = prevChats.findIndex(chat => chat.id === chatId);
+                  if (chatIndex >= 0) {
+                    const updatedChats = [...prevChats];
+                    updatedChats[chatIndex] = {
+                      ...updatedChats[chatIndex],
+                      title: data.title
+                    };
+                    return updatedChats;
+                  }
+                  return prevChats;
+                });
+              } else if (data.error) {
+                throw new Error(data.error);
+              }
+            } catch (e) {
+              if (e instanceof Error && e.message !== 'Unexpected end of JSON input') {
+                if (dataStr.includes('error')) throw e;
+              }
+            }
+          }
+        }
+      }
 
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unexpected error';
