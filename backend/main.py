@@ -7,10 +7,34 @@ from langchain_core.messages import (
     HumanMessage,
     AIMessage,
     SystemMessage,
+    BaseMessage,
 )
 import sqlite3
 import json
 from datetime import datetime, timezone
+from typing import TypedDict, Annotated
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import state, END, START, StateGraph
+from langgraph.graph.message import add_messages
+
+class ChatState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+
+model = ChatOllama(model='mistral:latest')
+
+def chat_node(state: ChatState):
+    messages = state['messages']
+    result = model.invoke(messages)
+    return {'messages': [result]}
+
+checkpointer = MemorySaver()
+graph = StateGraph(ChatState)
+graph.add_node('chat_node', chat_node)
+graph.add_edge(START, 'chat_node')
+graph.add_edge('chat_node', END)
+chatbot = graph.compile(checkpointer=checkpointer)
+
 
 load_dotenv()
 
@@ -169,8 +193,6 @@ def post_message(chat_id: str, payload: MessageRequest):
                 recent_messages.append(AIMessage(content=r["content"]))
                 
         # 4. Invoke LLM with System prompt, Summary and immediate context
-        model = ChatOllama(model="mistral:latest")
-        
         system_prompt = f"""You are a helpful, intelligent, and context-aware AI assistant.
 To help you answer the user, you have two sources of context:
 1. Long-Term Memory (Conversation Summary):
@@ -184,11 +206,21 @@ Instructions:
 - Format your output clearly using Markdown (lists, bolding, code blocks where appropriate).
 """
         
-        messages = [SystemMessage(content=system_prompt)] + recent_messages
+        config = {'configurable': {'thread_id': chat_id}}
         
         try:
-            response = model.invoke(messages)
-            assistant_reply = response.content
+            # Check if this thread has state. If not, seed it with the system prompt and previous history
+            current_state = chatbot.get_state(config)
+            if not current_state.values.get("messages"):
+                # recent_messages contains up to 10 messages, the last one is the CURRENT user message.
+                # So we seed with everything EXCEPT the last one.
+                history_to_seed = [SystemMessage(content=system_prompt)] + recent_messages[:-1]
+                if history_to_seed:
+                    chatbot.update_state(config, {"messages": history_to_seed})
+            
+            # Now invoke with the latest user message
+            response = chatbot.invoke({"messages": [HumanMessage(content=payload.message)]}, config=config)
+            assistant_reply = response['messages'][-1].content
             is_error = 0
         except Exception as e:
             assistant_reply = f"Error communicating with AI: {str(e)}"
