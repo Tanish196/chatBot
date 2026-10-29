@@ -4,6 +4,7 @@ export interface Message {
   sender: 'user' | 'assistant';
   timestamp: Date;
   isError?: boolean;
+  toolsUsed?: string[];
 }
 
 export interface Chat {

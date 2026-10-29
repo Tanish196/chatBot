@@ -25,6 +25,7 @@ export function useChat() {
             messages: chat.messages.map((m: any) => ({
               ...m,
               timestamp: new Date(m.timestamp),
+              toolsUsed: m.toolsUsed || [],
             })),
           }));
           setChats(parsedChats);
@@ -102,6 +103,7 @@ export function useChat() {
         content: '',
         sender: 'assistant',
         timestamp: new Date(),
+        toolsUsed: [],
       };
 
       setChats(prevChats => {
@@ -124,26 +126,63 @@ export function useChat() {
 
       let reply = '';
       let buffer = '';
-      
+      let accumulatedTools: string[] = [];
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        
+
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
-        
+
         // Keep the last incomplete line in the buffer
         buffer = lines.pop() || '';
-        
+
         for (const line of lines) {
           if (line.startsWith('data: ')) {
             const dataStr = line.substring(6).trim();
             if (dataStr === '[DONE]') break;
             if (!dataStr) continue;
-            
+
             try {
               const data = JSON.parse(dataStr);
-              if (data.chunk) {
+              if (data.clear_content) {
+                // Tools were invoked — clear the pre-tool "thinking" text
+                reply = '';
+                setChats(prevChats => {
+                  const chatIndex = prevChats.findIndex(chat => chat.id === chatId);
+                  if (chatIndex >= 0) {
+                    const updatedChats = [...prevChats];
+                    const msgIndex = updatedChats[chatIndex].messages.findIndex(m => m.id === assistantMsgId);
+                    if (msgIndex >= 0) {
+                      const updatedMessages = [...updatedChats[chatIndex].messages];
+                      updatedMessages[msgIndex] = { ...updatedMessages[msgIndex], content: '' };
+                      updatedChats[chatIndex] = { ...updatedChats[chatIndex], messages: updatedMessages };
+                    }
+                    return updatedChats;
+                  }
+                  return prevChats;
+                });
+              } else if (data.tool_used) {
+                // A tool was invoked — accumulate it and update the message
+                if (!accumulatedTools.includes(data.tool_used)) {
+                  accumulatedTools = [...accumulatedTools, data.tool_used];
+                }
+                setChats(prevChats => {
+                  const chatIndex = prevChats.findIndex(chat => chat.id === chatId);
+                  if (chatIndex >= 0) {
+                    const updatedChats = [...prevChats];
+                    const msgIndex = updatedChats[chatIndex].messages.findIndex(m => m.id === assistantMsgId);
+                    if (msgIndex >= 0) {
+                      const updatedMessages = [...updatedChats[chatIndex].messages];
+                      updatedMessages[msgIndex] = { ...updatedMessages[msgIndex], toolsUsed: [...accumulatedTools] };
+                      updatedChats[chatIndex] = { ...updatedChats[chatIndex], messages: updatedMessages };
+                    }
+                    return updatedChats;
+                  }
+                  return prevChats;
+                });
+              } else if (data.chunk) {
                 reply += data.chunk;
                 setChats(prevChats => {
                   const chatIndex = prevChats.findIndex(chat => chat.id === chatId);

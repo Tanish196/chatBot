@@ -51,6 +51,7 @@ export default function ChatMessages({
               role={message.sender}
               content={message.content}
               timestamp={message.timestamp}
+              toolsUsed={message.toolsUsed}
             />
           )
         ))}

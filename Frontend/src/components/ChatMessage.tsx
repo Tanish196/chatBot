@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Search, BookOpen } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { Message } from '../types/chat';
 
@@ -7,6 +7,7 @@ interface ChatMessageProps {
   role: Message['sender'];
   content: string;
   timestamp?: Date;
+  toolsUsed?: string[];
 }
 
 function formatTimestamp(timestamp?: Date) {
@@ -14,7 +15,19 @@ function formatTimestamp(timestamp?: Date) {
   return timestamp.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-export default function ChatMessage({ role, content, timestamp }: ChatMessageProps) {
+/** Return an icon for a known tool name. */
+function getToolIcon(toolName: string) {
+  const lower = toolName.toLowerCase();
+  if (lower.includes('search') || lower.includes('duckduckgo')) {
+    return <Search className="w-3 h-3" />;
+  }
+  if (lower.includes('wiki')) {
+    return <BookOpen className="w-3 h-3" />;
+  }
+  return <Search className="w-3 h-3" />;
+}
+
+export default function ChatMessage({ role, content, timestamp, toolsUsed }: ChatMessageProps) {
   const isUser = role === 'user';
   const timeLabel = formatTimestamp(timestamp);
   const [copied, setCopied] = useState(false);
@@ -29,6 +42,8 @@ export default function ChatMessage({ role, content, timestamp }: ChatMessagePro
     }
   };
 
+  const hasTools = !isUser && toolsUsed && toolsUsed.length > 0;
+
   return (
     <div className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}>
       {!isUser && (
@@ -40,12 +55,26 @@ export default function ChatMessage({ role, content, timestamp }: ChatMessagePro
       )}
 
       <div className={`max-w-[75%] ${isUser ? 'order-2' : ''}`}>
+        {/* Tool usage badge(s) — shown above the message bubble */}
+        {hasTools && (
+          <div className="flex flex-wrap gap-1.5 mb-1.5">
+            {toolsUsed!.map((tool) => (
+              <span
+                key={tool}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200"
+              >
+                {getToolIcon(tool)}
+                {tool}
+              </span>
+            ))}
+          </div>
+        )}
+
         <div
-          className={`relative group px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${
-            isUser
+          className={`relative group px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap ${isUser
               ? 'bg-indigo-600 text-white rounded-tr-none ml-auto'
               : 'bg-white text-gray-900 border border-gray-200 rounded-tl-none'
-          }`}
+            }`}
         >
           {!isUser && (
             <button
