@@ -20,10 +20,12 @@ Key fixes:
 
 import json
 import logging
+import os
 import re
 import sqlite3
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, Dict, Optional, Tuple, TypedDict, Union
 from urllib.parse import urlparse
 
 import requests as _requests
@@ -45,6 +47,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from pydantic import BaseModel
+
+from mcp_client import mcp_manager
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -114,12 +118,13 @@ def parse_gross_figure(gross_str: str) -> float:
 # ---------------------------------------------------------------------------
 # Tool Parsing & Text Sanitization
 # ---------------------------------------------------------------------------
-def parse_tool_invocation(text: str) -> tuple[str | None, str | None]:
-    """Extract tool name and query argument from various model response formats:
+def parse_tool_invocation(text: str) -> tuple[Optional[str], Union[dict, str, None]]:
+    """Extract tool name and query/arguments from various model response formats:
     - <|tool_call|> tags (phi4-mini)
     - Raw JSON arrays or objects
     - Markdown code blocks
-    - ReAct formats: ACTION: tool(query="...") or ACTION: tool \n QUERY: query
+    - ReAct formats: ACTION: tool(arg="...") or ACTION: tool \n (ARGS|PATH|QUERY|INPUT): ...
+    - Standard function calls
     """
     if not text:
         return None, None
@@ -139,16 +144,19 @@ def parse_tool_invocation(text: str) -> tuple[str | None, str | None]:
                     try:
                         args = json.loads(args)
                     except Exception:
-                        args = {'query': args}
-                query = args.get('query') if isinstance(args, dict) else str(args)
-                if name and query:
-                    return str(name).strip().lower(), str(query).strip()
+                        pass
+                if isinstance(args, dict) and 'query' in args and len(args) == 1:
+                    args = args['query']
+                if name:
+                    return str(name).strip().lower(), args
         except Exception:
             pass
         name_m = re.search(r'"name"\s*:\s*"([^"]+)"', content)
         query_m = re.search(r'"query"\s*:\s*"([^"]+)"', content)
         if name_m and query_m:
             return name_m.group(1).strip().lower(), query_m.group(1).strip()
+        if name_m:
+            return name_m.group(1).strip().lower(), {}
 
     # 2. Raw JSON or markdown fenced JSON
     json_candidates = []
@@ -164,38 +172,74 @@ def parse_tool_invocation(text: str) -> tuple[str | None, str | None]:
                 if isinstance(data, list) and data:
                     data = data[0]
                 if isinstance(data, dict):
-                    name = data.get('name') or data.get('function', {}).get('name')
-                    args = data.get('arguments') or data.get('parameters') or {}
+                    name = data.get('name') or data.get('tool') or data.get('function', {}).get('name')
+                    args = data.get('arguments') or data.get('parameters') or data.get('args') or {}
                     if isinstance(args, str):
                         try:
                             args = json.loads(args)
                         except Exception:
-                            args = {'query': args}
-                    query = args.get('query') if isinstance(args, dict) else str(args)
-                    if name and query:
-                        return str(name).strip().lower(), str(query).strip()
+                            pass
+                    if isinstance(args, dict) and 'query' in args and len(args) == 1:
+                        args = args['query']
+                    if name:
+                        return str(name).strip().lower(), args
             except Exception:
                 pass
 
-    # 3. ACTION: tool_name(query: "...") or ACTION: tool_name("...")
+    # 3. ACTION: tool_name(args) or known_tool(args)
     m_call = re.search(
-        r'(?:ACTION:\s*)?(web_search|wikipedia_search)\s*\(\s*(?:query\s*[:=]\s*)?["\']?(.*?)["\']?\s*\)',
+        r'ACTION:\s*([a-zA-Z0-9_]+)\s*\(([\s\S]*?)\)',
         text,
         re.IGNORECASE,
     )
+    if not m_call:
+        m_call = re.search(
+            r'\b(web_search|wikipedia_search|read_text_file|read_file|read_multiple_files|write_file|edit_file|list_directory|list_directory_with_sizes|directory_tree|search_files|get_file_info|move_file|create_directory|list_allowed_directories)\s*\(([\s\S]*?)\)',
+            text,
+            re.IGNORECASE,
+        )
     if m_call:
-        return m_call.group(1).lower().strip(), m_call.group(2).strip()
+        name = m_call.group(1).lower().strip()
+        arg = m_call.group(2).strip()
+        if arg:
+            if arg.startswith('{') and arg.endswith('}'):
+                try:
+                    return name, json.loads(arg)
+                except Exception:
+                    pass
+            kv = re.findall(r'([a-zA-Z0-9_]+)\s*[:=]\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,)]+))', arg)
+            if kv:
+                d = {}
+                for item in kv:
+                    k = item[0]
+                    v = item[1] or item[2] or item[3]
+                    d[k] = v
+                if 'query' in d and len(d) == 1:
+                    return name, d['query']
+                return name, d
+            return name, arg.strip('"\'')
+        return name, {}
 
-    # 4. ACTION: tool_name \n QUERY: query
+    # 4. ACTION: tool_name \n (ARGS|PATH|QUERY|INPUT): arg
     m_react = re.search(
-        r'ACTION:\s*([a-zA-Z0-9_]+)[\r\n]+\s*(?:QUERY|INPUT):\s*(.*)',
+        r'ACTION:\s*([a-zA-Z0-9_]+)[\r\n]+\s*(?:ARGS|PATH|QUERY|INPUT):\s*([\s\S]*)',
         text,
         re.IGNORECASE,
     )
     if m_react:
-        return m_react.group(1).strip().lower(), m_react.group(2).strip().strip('"\'')
+        name = m_react.group(1).strip().lower()
+        val = m_react.group(2).strip().strip('"\'')
+        if val.startswith('{') and val.endswith('}'):
+            try:
+                d = json.loads(val)
+                if isinstance(d, dict) and 'query' in d and len(d) == 1:
+                    return name, d['query']
+                return name, d
+            except Exception:
+                pass
+        return name, val
 
-    # 5. ACTION: tool_name query
+    # 5. ACTION: tool_name arg
     m_simple = re.search(
         r'^ACTION:\s*([a-zA-Z0-9_]+)\s*[:\-]?\s*(.*)$',
         text,
@@ -203,9 +247,8 @@ def parse_tool_invocation(text: str) -> tuple[str | None, str | None]:
     )
     if m_simple:
         name = m_simple.group(1).strip().lower()
-        query = m_simple.group(2).strip().strip('"\'')
-        if query and name in ('web_search', 'wikipedia_search'):
-            return name, query
+        val = m_simple.group(2).strip().strip('"\'')
+        return name, val
 
     return None, None
 
@@ -243,14 +286,17 @@ def strip_json_and_tool_tags(text: str) -> str:
                 cleaned_parts.append(p)
         text = " ".join(cleaned_parts)
 
+    # Strip markdown fenced json containing tool calls
+    text = re.sub(r'```(?:json)?\s*\[?\s*\{[\s\S]*?"name"[\s\S]*?\}?\s*\]?\s*```', '', text)
+
     # Strip standalone JSON tool arrays: [{"name": ...}] or {"name": ...}
     if '[{"name"' in text or '{"name"' in text:
         text = re.sub(r'\[\s*\{\s*"name"[\s\S]*?\}\s*\]', '', text)
         text = re.sub(r'\{\s*"name"[\s\S]*?\}', '', text)
 
-    # Strip ACTION: and QUERY: lines
+    # Strip ACTION: and ARGS/QUERY/PATH/INPUT lines
     text = re.sub(r'^ACTION:\s*[a-zA-Z0-9_]+.*$', '', text, flags=re.MULTILINE | re.IGNORECASE)
-    text = re.sub(r'^QUERY:\s*.*$', '', text, flags=re.MULTILINE | re.IGNORECASE)
+    text = re.sub(r'^(?:ARGS|QUERY|PATH|INPUT):\s*.*$', '', text, flags=re.MULTILINE | re.IGNORECASE)
     
     return text.lstrip()
 
@@ -471,7 +517,9 @@ TOOL_DISPLAY_NAMES = {
 
 
 def get_tool_display_name(tool_name: str) -> str:
-    return TOOL_DISPLAY_NAMES.get(tool_name, tool_name)
+    if tool_name in TOOL_DISPLAY_NAMES:
+        return TOOL_DISPLAY_NAMES[tool_name]
+    return mcp_manager.get_display_name(tool_name)
 
 
 # ---------------------------------------------------------------------------
@@ -512,7 +560,17 @@ chatbot = graph.compile(checkpointer=checkpointer)
 # ---------------------------------------------------------------------------
 load_dotenv()
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        await mcp_manager.initialize()
+        logger.info("Filesystem MCP Server initialized at startup with tools: %s", mcp_manager.list_tool_names())
+    except Exception as exc:
+        logger.warning("Filesystem MCP Server startup initialization deferred: %s", exc)
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -570,6 +628,7 @@ def initialize_db():
 
 
 initialize_db()
+
 
 # ---------------------------------------------------------------------------
 # Grounding Instructions
@@ -651,8 +710,8 @@ def get_chats():
 
 
 @app.post("/chats/{chat_id}/message")
-def post_message(chat_id: str, payload: MessageRequest):
-    def event_stream():
+async def post_message(chat_id: str, payload: MessageRequest):
+    async def event_stream():
         conn = get_db()
         cursor = conn.cursor()
         try:
@@ -711,7 +770,14 @@ def post_message(chat_id: str, payload: MessageRequest):
                 else:
                     recent_messages.append(AIMessage(content=content))
 
-            # System prompt with clear tool execution protocol and grounding rules
+            # Ensure MCP tools are ready
+            if not mcp_manager._initialized:
+                try:
+                    await mcp_manager.initialize()
+                except Exception as mcp_err:
+                    logger.warning("Could not initialize MCP server on-demand: %s", mcp_err)
+
+            # System prompt with web/wiki tools + self-hosted free-tier Filesystem MCP tools
             system_prompt = f"""You are a helpful, intelligent, and context-aware AI assistant.
 
 You have two sources of background context:
@@ -720,29 +786,48 @@ You have two sources of background context:
 
 2. Immediate Context (Recent Messages): the recent flow of this chat session.
 
-You have access to two tools:
-- wikipedia_search(query): retrieve encyclopedic Wikipedia content and verified structured ranking tables. Use this first for rankings, top lists, box office tables, and film records.
-- web_search(query): search DuckDuckGo for current news, recent releases, articles, and reviews.
+TOOL SELECTION RULES (read carefully):
+- Only call a tool when it is genuinely needed to answer the user's request.
+- For casual conversation, greetings, or general explanations/coding help that do not need live data or local files, answer directly WITHOUT calling any tool.
+- For general knowledge, biographies, people, movies, rankings, news, or external facts NOT in your local files: use `wikipedia_search` or `web_search`.
+- ONLY use Filesystem MCP tools when the user explicitly asks about local files, directories, code, or documents in the workspace. NEVER use Filesystem MCP tools to look up people, celebrities, general facts, or web topics.
 
-To use a tool, reply in this EXACT format on a single line:
+WEB & ENCYCLOPEDIC TOOLS:
+- wikipedia_search(query): retrieve encyclopedic Wikipedia content, biographies, and verified structured ranking tables.
+- web_search(query): search DuckDuckGo for current news, recent releases, articles, and general web information.
+
+{mcp_manager.get_prompt_documentation()}
+
+HOW TO CALL A TOOL:
+Reply in this EXACT format:
 ACTION: <tool_name>
 QUERY: <search query>
 
+(For Filesystem MCP tools that take JSON parameters, you can use ARGS:)
+ACTION: <mcp_tool_name>
+ARGS: {{"path": "{mcp_manager.allowed_dir}"}}
+
 Examples:
+- User asks "tell me about robert pattinson":
 ACTION: wikipedia_search
-QUERY: List of highest-grossing Hindi films
+QUERY: Robert Pattinson
 
+- User asks "latest box office news":
 ACTION: web_search
-QUERY: highest grossing Hindi movies box office
+QUERY: latest box office news
 
-When you have the facts you need to answer the user, provide your complete response directly in Markdown.
-Do NOT output ACTION or QUERY when giving your final answer.
+- User asks "what files are in the backend folder?":
+ACTION: list_directory
+ARGS: {{"path": "backend"}}
+
+When you have the facts you need (or if no tool is needed), provide your complete response directly in Markdown.
+Do NOT output ACTION, QUERY, or ARGS when giving your final answer.
 
 {GROUNDING_INSTRUCTIONS}
 
 General guidelines:
-- Format output clearly using Markdown (lists, bolding, tables where appropriate).
-- Cite source URLs for factual statements.
+- Format output clearly using Markdown (lists, bolding, tables, code blocks where appropriate).
+- Cite source URLs for web/Wikipedia facts, and file paths when referencing local workspace files.
 """
 
             logger.info("[request] chat_id=%s message=%r", chat_id, payload.message[:80])
@@ -764,20 +849,46 @@ General guidelines:
             while iterations < MAX_TOOL_ITERATIONS:
                 logger.info("[agent_loop] Iteration %d: invoking LLM", iterations)
                 try:
-                    llm_resp = model.invoke(agent_messages)
+                    llm_resp = await model.ainvoke(agent_messages)
                     content = llm_resp.content or ""
                 except Exception as exc:
                     logger.error("[agent_loop] Model invocation error: %s", exc)
                     break
 
-                tool_name, tool_query = parse_tool_invocation(content)
-                if not tool_name or tool_name not in TOOL_REGISTRY:
+                tool_name, tool_args = parse_tool_invocation(content)
+                is_mcp = bool(
+                    tool_name
+                    and (
+                        tool_name in mcp_manager.tools
+                        or tool_name.startswith(
+                            (
+                                "read_",
+                                "list_",
+                                "write_",
+                                "edit_",
+                                "search_",
+                                "create_",
+                                "move_",
+                                "get_",
+                                "directory_",
+                            )
+                        )
+                    )
+                )
+                is_local = bool(tool_name and tool_name in TOOL_REGISTRY)
+
+                if not tool_name or (not is_mcp and not is_local):
                     # Model gave a direct text response or no valid tool was requested
                     break
 
-                normalized_query = tool_query.strip().lower()
-                call_key = (tool_name, normalized_query)
                 display_name = get_tool_display_name(tool_name)
+
+                if is_mcp:
+                    norm_args = mcp_manager.normalize_arguments(tool_name, tool_args)
+                    call_key = (tool_name, json.dumps(norm_args, sort_keys=True))
+                else:
+                    norm_args = str(tool_args).strip().lower()
+                    call_key = (tool_name, norm_args)
 
                 if display_name not in tools_used:
                     tools_used.append(display_name)
@@ -785,23 +896,27 @@ General guidelines:
                     yield f"data: {json.dumps({'clear_content': True})}\n\n"
 
                 if call_key in executed_tool_calls:
-                    logger.warning("[agent_loop] Repeated tool call detected: %s(%r)", tool_name, tool_query)
+                    logger.warning("[agent_loop] Repeated tool call detected: %s(%r)", tool_name, tool_args)
                     tool_result = (
-                        f"TOOL_ALREADY_CALLED: You already searched for '{tool_query}'. "
+                        f"TOOL_ALREADY_CALLED: You already called '{tool_name}' with these arguments. "
                         "Use the retrieved information above to construct your final answer."
                     )
                 else:
                     executed_tool_calls.add(call_key)
-                    logger.info("[agent_loop] Executing tool=%s query=%r", tool_name, tool_query)
+                    logger.info("[agent_loop] Executing tool=%s args=%r", tool_name, tool_args)
                     try:
-                        tool_fn = TOOL_REGISTRY[tool_name]
-                        tool_result = tool_fn.invoke(tool_query)
+                        if is_mcp:
+                            tool_result = await mcp_manager.execute_tool(tool_name, tool_args)
+                        else:
+                            tool_fn = TOOL_REGISTRY[tool_name]
+                            tool_result = tool_fn.invoke(tool_args)
                     except Exception as exc:
                         logger.error("[agent_loop] Tool execution error: %s", exc)
                         tool_result = f"TOOL_ERROR: {exc}"
                     logger.info("[agent_loop] Tool result preview: %r", str(tool_result)[:200])
 
-                agent_messages.append(AIMessage(content=f"ACTION: {tool_name}\nQUERY: {tool_query}"))
+                args_str = json.dumps(tool_args) if isinstance(tool_args, dict) else str(tool_args)
+                agent_messages.append(AIMessage(content=f"ACTION: {tool_name}\nARGS: {args_str}"))
                 agent_messages.append(
                     HumanMessage(
                         content=(
@@ -831,7 +946,7 @@ General guidelines:
             streamed_len = 0
 
             try:
-                for chunk in model.stream(agent_messages):
+                async for chunk in model.astream(agent_messages):
                     chunk_text = chunk.content if isinstance(chunk, AIMessage) else str(chunk)
                     if chunk_text:
                         raw_accumulated += chunk_text
@@ -912,7 +1027,7 @@ Rules:
 - Keep concise; omit small talk and repetition.
 """
                 try:
-                    summary_response = model.invoke(summary_prompt)
+                    summary_response = await model.ainvoke(summary_prompt)
                     new_summary = summary_response.content
                     cursor.execute(
                         "UPDATE chats SET summary = ? WHERE id = ?", (new_summary, chat_id)
